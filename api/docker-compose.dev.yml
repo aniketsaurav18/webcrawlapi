@@ -1,0 +1,48 @@
+version: "3.8"
+
+services:
+  web-scraper-api:
+    build: .
+    container_name: web-scraper-api-dev
+    dns:
+      - 8.8.8.8
+    ports:
+      - "9000:8000"
+    environment:
+      - PYTHONPATH=/app
+      - ENVIRONMENT=development
+      - DEBUG=true
+      - RELOAD=true
+      - PYTHONDONTWRITEBYTECODE=1
+      - PYTHONUNBUFFERED=1
+    volumes:
+      - ./logs:/app/logs
+      # Exclude cache directories to prevent conflicts
+      - /app/__pycache__
+      - /app/.pytest_cache
+    restart: unless-stopped
+    develop:
+      watch:
+        - action: sync
+          path: .
+          target: /app
+          ignore:
+            - __pycache__/
+            - "*.pyc"
+            - .git/
+            - .pytest_cache/
+            - logs/
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+    deploy:
+      resources:
+        limits:
+          memory: 2G
+          cpus: "1.0"
+        reservations:
+          memory: 1G
+          cpus: "0.5"
