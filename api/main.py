@@ -19,6 +19,8 @@ from pydantic import BaseModel, HttpUrl, Field, validator
 import uvicorn
 
 from crawl4ai import AsyncWebCrawler, BrowserConfig, CrawlerRunConfig, CacheMode, MemoryAdaptiveDispatcher
+from crawl4ai.markdown_generation_strategy import DefaultMarkdownGenerator
+from crawl4ai.content_filter_strategy import PruningContentFilter
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -73,6 +75,26 @@ class ScrapeRequest(BaseModel):
     follow_internal_links: bool = Field(default=True, description="Whether to follow and crawl internal links")
     chunk_size: int = Field(default=5000, ge=1000, le=10000, description="Size of content chunks in characters")
     extract_metadata: bool = Field(default=True, description="Whether to extract additional metadata")
+    # Markdown generation controls
+    markdown_ignore_links: bool = Field(default=False, description="Ignore links in generated markdown")
+    markdown_skip_internal_links: bool = Field(default=True, description="Drop internal anchor links")
+    markdown_ignore_images: bool = Field(default=True, description="Remove image references from markdown")
+    markdown_body_width: int = Field(default=0, ge=0, description="Line wrap width; 0 disables wrapping")
+    # Content pruning/filtering controls
+    content_filter_threshold: float = Field(default=0.5, ge=0.0, le=1.0, description="Pruning threshold for low-density content")
+    content_filter_threshold_type: str = Field(default="fixed", description="Pruning threshold type (e.g., fixed)")
+    content_filter_min_word_threshold: int = Field(default=50, ge=0, description="Discard blocks shorter than this many words")
+    # HTML cleanup / page gating
+    excluded_tags: List[str] = Field(default_factory=lambda: ["nav", "footer", "header"], description="HTML tags to strip from pages")
+    word_count_threshold: int = Field(default=10, ge=0, description="Skip pages with too little content")
+    # Result formatting preference
+    prefer_fit_markdown: bool = Field(default=True, description="If available, return fit_markdown instead of raw")
+    # Page load / rendering behavior
+    magic: bool = Field(default=True, description="Enable Crawl4AI magic mode for robust extraction")
+    remove_overlay_elements: bool = Field(default=True, description="Remove overlays/popups from the page before extraction")
+    wait_for: Optional[str] = Field(default="css:main, article, #content", description="Selector or condition to wait for before scraping")
+    page_timeout: int = Field(default=60000, ge=0, description="Page load timeout in milliseconds")
+    delay_before_return_html: float = Field(default=2.0, ge=0.0, description="Additional delay (seconds) after load before returning HTML")
     
     @validator('url')
     def validate_url(cls, v):
@@ -350,17 +372,61 @@ def extract_all_links(html_links: Dict[str, List[Dict]], base_url: str) -> List[
     return all_links
 
 
-async def crawl_single_page(crawler: AsyncWebCrawler, url: str) -> Dict[str, Any]:
+def _get_markdown_text(markdown_obj: Any, prefer_fit: bool = True) -> str:
+    """Return a normalized markdown string, preferring fit_markdown when available."""
+    if markdown_obj is None:
+        return ""
+    # Prefer structured object's fit_markdown
+    if prefer_fit and hasattr(markdown_obj, "fit_markdown"):
+        text = getattr(markdown_obj, "fit_markdown")
+        if isinstance(text, str):
+            return text
+    # If it's already a string
+    if isinstance(markdown_obj, str):
+        return markdown_obj
+    # Fallback to common attribute name
+    if hasattr(markdown_obj, "markdown") and isinstance(getattr(markdown_obj, "markdown"), str):
+        return getattr(markdown_obj, "markdown")
+    # Last resort stringify
+    return str(markdown_obj)
+
+
+async def crawl_single_page(
+    crawler: AsyncWebCrawler,
+    url: str,
+    run_config: Optional[CrawlerRunConfig] = None,
+    prefer_fit_markdown: bool = True,
+) -> Dict[str, Any]:
     """Crawl a single page and return its content and links."""
     try:
-        run_config = CrawlerRunConfig(cache_mode=CacheMode.BYPASS, stream=False)
-        result = await crawler.arun(url=url, config=run_config)
+        if run_config is None:
+            run_config = CrawlerRunConfig(cache_mode=CacheMode.BYPASS, stream=False)
+        # Enforce an explicit asyncio-level timeout using page_timeout (ms) when available
+        timeout_sec = None
+        if hasattr(run_config, "page_timeout") and run_config.page_timeout:
+            # Convert ms -> sec and add a small buffer
+            timeout_sec = max(run_config.page_timeout / 1000.0, 1.0)
+
+        try:
+            if timeout_sec:
+                result = await asyncio.wait_for(crawler.arun(url=url, config=run_config), timeout=timeout_sec)
+            else:
+                result = await crawler.arun(url=url, config=run_config)
+        except asyncio.TimeoutError:
+            return {
+                'url': url,
+                'title': '',
+                'markdown': '',
+                'links': {},
+                'success': False,
+                'error': f"Skipped (page load exceeded {timeout_sec:.1f}s timeout)"
+            }
         
         if result.success and result.markdown:
             return {
                 'url': url,
                 'title': result.metadata.get('title', '') if result.metadata else '',
-                'markdown': result.markdown,
+                'markdown': _get_markdown_text(result.markdown, prefer_fit_markdown),
                 'links': result.links or {},
                 'success': True,
                 'error': None
@@ -401,10 +467,16 @@ async def crawl_single_page(crawler: AsyncWebCrawler, url: str) -> Dict[str, Any
         }
 
 
-async def crawl_multiple_pages(crawler: AsyncWebCrawler, urls: List[str], max_concurrent: int = 10) -> List[Dict[str, Any]]:
+async def crawl_multiple_pages(
+    crawler: AsyncWebCrawler,
+    urls: List[str],
+    max_concurrent: int = 10,
+    run_config: Optional[CrawlerRunConfig] = None,
+    prefer_fit_markdown: bool = True,
+) -> List[Dict[str, Any]]:
     """Crawl multiple pages in parallel."""
     try:
-        crawl_config = CrawlerRunConfig(cache_mode=CacheMode.BYPASS, stream=False)
+        crawl_config = run_config or CrawlerRunConfig(cache_mode=CacheMode.BYPASS, stream=False)
         dispatcher = MemoryAdaptiveDispatcher(
             memory_threshold_percent=70.0,
             check_interval=1.0,
@@ -418,7 +490,7 @@ async def crawl_multiple_pages(crawler: AsyncWebCrawler, urls: List[str], max_co
             processed_results.append({
                 'url': result.url,
                 'title': result.metadata.get('title', '') if result.metadata else '',
-                'markdown': result.markdown if result.success else '',
+                'markdown': _get_markdown_text(result.markdown, prefer_fit_markdown) if result.success else '',
                 'links': result.links if result.success else {},
                 'success': result.success,
                 'error': result.error_message if not result.success else None
@@ -429,11 +501,17 @@ async def crawl_multiple_pages(crawler: AsyncWebCrawler, urls: List[str], max_co
         return [{'url': url, 'title': '', 'markdown': '', 'links': {}, 'success': False, 'error': str(e)} for url in urls]
 
 
-async def crawl_recursive_internal_links(crawler: AsyncWebCrawler, start_urls: List[str],
-                                       max_depth: int = 3, max_pages: int = 50,
-                                       max_concurrent: int = 10) -> List[Dict[str, Any]]:
+async def crawl_recursive_internal_links(
+    crawler: AsyncWebCrawler,
+    start_urls: List[str],
+    max_depth: int = 3,
+    max_pages: int = 50,
+    max_concurrent: int = 10,
+    run_config: Optional[CrawlerRunConfig] = None,
+    prefer_fit_markdown: bool = True,
+) -> List[Dict[str, Any]]:
     """Recursively crawl internal and subdomain links from start URLs up to a maximum depth."""
-    run_config = CrawlerRunConfig(cache_mode=CacheMode.BYPASS, stream=False)
+    run_config = run_config or CrawlerRunConfig(cache_mode=CacheMode.BYPASS, stream=False)
     dispatcher = MemoryAdaptiveDispatcher(
         memory_threshold_percent=70.0,
         check_interval=1.0,
@@ -486,7 +564,7 @@ async def crawl_recursive_internal_links(crawler: AsyncWebCrawler, start_urls: L
                 result_data = {
                     'url': norm_url,
                     'title': result.metadata.get('title', '') if result.metadata else '',
-                    'markdown': result.markdown if result.success else '',
+                    'markdown': _get_markdown_text(result.markdown, prefer_fit_markdown) if result.success else '',
                     'links': result.links if result.success else {},
                     'success': result.success,
                     'error': result.error_message if not result.success else None,
@@ -574,6 +652,37 @@ async def scrape_website(request: ScrapeRequest, background_tasks: BackgroundTas
     errors = []
     
     try:
+        # Build Markdown generator and run configuration from request params
+        md_generator = DefaultMarkdownGenerator(
+            content_filter=PruningContentFilter(
+                threshold=request.content_filter_threshold,
+                threshold_type=request.content_filter_threshold_type,
+                min_word_threshold=request.content_filter_min_word_threshold,
+            ),
+            options={
+                "ignore_links": request.markdown_ignore_links,
+                "skip_internal_links": request.markdown_skip_internal_links,
+                "ignore_images": request.markdown_ignore_images,
+                "body_width": request.markdown_body_width,
+            },
+        )
+
+        run_config = CrawlerRunConfig(
+            cache_mode=CacheMode.BYPASS,
+            stream=False,
+            markdown_generator=md_generator,
+            excluded_tags=request.excluded_tags,
+            exclude_external_links=not request.include_external_links,
+            exclude_social_media_links=not request.include_social_media,
+            word_count_threshold=request.word_count_threshold,
+            # New advanced loading controls
+            magic=request.magic,
+            remove_overlay_elements=request.remove_overlay_elements,
+            wait_for=request.wait_for,
+            page_timeout=request.page_timeout,
+            delay_before_return_html=request.delay_before_return_html,
+        )
+
         # Start with the initial URL, normalized
         start_urls = [normalize_url(str(request.url))]
         
@@ -584,14 +693,18 @@ async def scrape_website(request: ScrapeRequest, background_tasks: BackgroundTas
                 start_urls,
                 max_depth=request.max_depth,
                 max_pages=request.max_pages,
-                max_concurrent=request.max_concurrent
+                max_concurrent=request.max_concurrent,
+                run_config=run_config,
+                prefer_fit_markdown=request.prefer_fit_markdown,
             )
         else:
             # Just crawl the single page or specified pages
             crawl_results = await crawl_multiple_pages(
                 global_crawler, 
                 start_urls, 
-                max_concurrent=request.max_concurrent
+                max_concurrent=request.max_concurrent,
+                run_config=run_config,
+                prefer_fit_markdown=request.prefer_fit_markdown,
             )
         
         end_time = datetime.now()
