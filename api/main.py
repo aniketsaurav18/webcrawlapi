@@ -92,7 +92,7 @@ class ScrapeRequest(BaseModel):
     # Page load / rendering behavior
     magic: bool = Field(default=True, description="Enable Crawl4AI magic mode for robust extraction")
     remove_overlay_elements: bool = Field(default=True, description="Remove overlays/popups from the page before extraction")
-    wait_for: Optional[str] = Field(default="css:main, article, #content", description="Selector or condition to wait for before scraping")
+    wait_for: Optional[str] = Field(default="", description="Selector or condition to wait for before scraping")
     page_timeout: int = Field(default=60000, ge=0, description="Page load timeout in milliseconds")
     delay_before_return_html: float = Field(default=2.0, ge=0.0, description="Additional delay (seconds) after load before returning HTML")
     
